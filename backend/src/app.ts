@@ -1,4 +1,6 @@
+
 import 'express-async-errors';
+
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -10,7 +12,7 @@ import { generalLimiter, authLimiter } from './middleware/rateLimiter';
 import { errorHandler } from './middleware/errorHandler';
 import { protect, adminOnly } from './middleware/auth';
 
-// ─── Route Imports ────────────────────────────────────────────────────────────
+// ─── Public Route Imports ────────────────────────────────────────────────────
 import authRoutes from './routes/auth.routes';
 import productRoutes from './routes/product.routes';
 import categoryRoutes from './routes/category.routes';
@@ -21,7 +23,7 @@ import wishlistRoutes from './routes/wishlist.routes';
 import orderRoutes from './routes/order.routes';
 import paymentRoutes from './routes/payment.routes';
 
-// Admin routes
+// ─── Admin Route Imports ─────────────────────────────────────────────────────
 import adminProductRoutes from './routes/admin/product.routes';
 import adminCategoryRoutes from './routes/admin/category.routes';
 import adminCollectionRoutes from './routes/admin/collection.routes';
@@ -36,12 +38,35 @@ import adminMediaRoutes from './routes/admin/media.routes';
 
 const app = express();
 
-// ─── Security Middleware ──────────────────────────────────────────────────────
-app.use(helmet());
+// ─── CORS Configuration ──────────────────────────────────────────────────────
+// Render FRONTEND_URL can contain comma-separated trusted origins.
+// Example:
+// https://your-site.vercel.app,https://your-preview.vercel.app
+const configuredOrigins = (process.env.FRONTEND_URL || 'http://localhost:5173')
+  .split(',')
+  .map((origin) => origin.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+
+app.use(
+  helmet()
+);
 
 app.use(
   cors({
-    origin: process.env.FRONTEND_URL || 'http://localhost:5173',
+    origin: (origin, callback) => {
+      // Allow requests without an Origin header (health checks, server-to-server).
+      if (!origin) {
+        return callback(null, true);
+      }
+
+      const normalizedOrigin = origin.replace(/\/+$/, '');
+
+      if (configuredOrigins.includes(normalizedOrigin)) {
+        return callback(null, true);
+      }
+
+      return callback(new Error('Not allowed by CORS'));
+    },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization'],
@@ -53,7 +78,7 @@ app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 app.use(cookieParser());
 
-// ─── Logger ───────────────────────────────────────────────────────────────────
+// ─── Request Logger ───────────────────────────────────────────────────────────
 if (process.env.NODE_ENV === 'development') {
   app.use(morgan('dev'));
 }
@@ -70,53 +95,77 @@ app.get('/health', (_req, res) => {
     2: 'connecting',
     3: 'disconnecting',
   };
-  res.json({
-    success: true,
-    message: 'IRAYA API is running',
+
+  const databaseState =
+    dbStates[mongoose.connection.readyState] || 'unknown';
+
+  const isDatabaseConnected = mongoose.connection.readyState === 1;
+
+  return res.status(isDatabaseConnected ? 200 : 503).json({
+    success: isDatabaseConnected,
+    message: isDatabaseConnected
+      ? 'IRAYA API is running'
+      : 'IRAYA API is running but database is unavailable',
     environment: process.env.NODE_ENV || 'development',
-    database: dbStates[mongoose.connection.readyState] || 'unknown',
+    database: databaseState,
     timestamp: new Date().toISOString(),
   });
 });
 
-// ─── Development-Only DB Diagnostic (never exposed in production) ─────────────
-if ((process.env.NODE_ENV || 'development') === 'development') {
-  app.get('/api/v1/dev/db-status', async (_req, res) => {
-    const dbStates: Record<number, string> = {
-      0: 'disconnected',
-      1: 'connected',
-      2: 'connecting',
-      3: 'disconnecting',
-    };
-    const uri = process.env.MONGODB_URI || '';
-    const hostType = uri.startsWith('mongodb+srv://')
-      ? 'MongoDB Atlas'
-      : uri.includes('localhost') || uri.includes('127.0.0.1')
-        ? 'Local MongoDB'
-        : 'Other';
+// ─── Development-Only Database Diagnostic ────────────────────────────────────
+if (process.env.NODE_ENV !== 'production') {
+  app.get('/api/v1/dev/db-status', async (_req, res, next) => {
+    try {
+      const dbStates: Record<number, string> = {
+        0: 'disconnected',
+        1: 'connected',
+        2: 'connecting',
+        3: 'disconnecting',
+      };
 
-    const state = dbStates[mongoose.connection.readyState] || 'unknown';
-    const collections: Record<string, number> = {};
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
-      const cols = await mongoose.connection.db.listCollections().toArray();
-      for (const c of cols) {
-        collections[c.name] = await mongoose.connection.db
-          .collection(c.name)
-          .countDocuments();
+      const uri = process.env.MONGODB_URI || '';
+
+      const hostType = uri.startsWith('mongodb+srv://')
+        ? 'MongoDB Atlas'
+        : uri.includes('localhost') || uri.includes('127.0.0.1')
+          ? 'Local MongoDB'
+          : 'Other';
+
+      const state =
+        dbStates[mongoose.connection.readyState] || 'unknown';
+
+      const collections: Record<string, number> = {};
+
+      if (
+        mongoose.connection.readyState === 1 &&
+        mongoose.connection.db
+      ) {
+        const collectionList =
+          await mongoose.connection.db.listCollections().toArray();
+
+        for (const collection of collectionList) {
+          collections[collection.name] =
+            await mongoose.connection.db
+              .collection(collection.name)
+              .countDocuments();
+        }
       }
-    }
 
-    res.json({
-      success: true,
-      connectionState: state,
-      databaseName: mongoose.connection.db?.databaseName || null,
-      hostType,
-      collections,
-    });
+      return res.json({
+        success: true,
+        connectionState: state,
+        databaseName:
+          mongoose.connection.db?.databaseName || null,
+        hostType,
+        collections,
+      });
+    } catch (error) {
+      return next(error);
+    }
   });
 }
 
-// ─── Public Routes ────────────────────────────────────────────────────────────
+// ─── Public API Routes ───────────────────────────────────────────────────────
 app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/products', productRoutes);
 app.use('/api/v1/categories', categoryRoutes);
@@ -125,7 +174,7 @@ app.use('/api/v1/settings', settingsRoutes);
 app.use('/api/v1/cart', cartRoutes);
 app.use('/api/v1/payment', paymentRoutes);
 
-// ─── Protected Routes (Require Auth) ─────────────────────────────────────────
+// ─── Authenticated Customer Routes ───────────────────────────────────────────
 app.use('/api/v1/wishlist', protect, wishlistRoutes);
 app.use('/api/v1/orders', protect, orderRoutes);
 
@@ -142,8 +191,8 @@ app.use('/api/v1/admin/dashboard', protect, adminOnly, adminDashboardRoutes);
 app.use('/api/v1/admin/profile', protect, adminOnly, adminProfileRoutes);
 app.use('/api/v1/admin/media', protect, adminOnly, adminMediaRoutes);
 
-// ─── 404 Handler ─────────────────────────────────────────────────────────────
-app.use('*', (req, res) => {
+// ─── 404 Handler ──────────────────────────────────────────────────────────────
+app.use((req, res) => {
   res.status(404).json({
     success: false,
     statusCode: 404,
